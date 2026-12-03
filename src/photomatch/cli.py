@@ -7,7 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-from photomatch.scanner import find_duplicate_photos
+from photomatch.scanner import (
+    find_duplicate_images,
+    find_duplicate_photos,
+)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -23,10 +26,30 @@ def _make_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="write the results to a JSON report",
     )
+    parser.add_argument(
+        "--distance",
+        dest="dhash_threshold",
+        type=int,
+        metavar="DISTANCE",
+        help="enable resized-image matching with this dHash Hamming threshold",
+    )
     return parser
 
 
-def _report(root: Path, groups: list[list[Path]]) -> dict[str, object]:
+def _report(root: Path, groups: list[list[Path]] | list[dict[str, object]]) -> dict[str, object]:
+    if groups and isinstance(groups[0], dict):
+        return {
+            "root": str(root),
+            "method": "exact_sha256_and_dhash",
+            "duplicate_groups": [
+                {
+                    "files": [str(path.relative_to(root)) for path in group["files"]],
+                    "match_type": group["match_type"],
+                    "distance": group["distance"],
+                }
+                for group in groups
+            ],
+        }
     return {
         "root": str(root),
         "method": "exact_sha256",
@@ -49,8 +72,21 @@ def main(argv: list[str] | None = None) -> int:
     def record_error(path: Path, error: OSError) -> None:
         errors.append((path, error))
 
+    def record_decode_error(path: Path, error: OSError) -> None:
+        print(f"Error processing image {path}: {error}", file=sys.stderr)
+
     try:
-        groups = find_duplicate_photos(root, on_error=record_error)
+        if args.dhash_threshold is not None:
+            if args.dhash_threshold < 0:
+                parser.error("dHash distance must be nonnegative")
+            groups = find_duplicate_images(
+                root,
+                on_error=record_error,
+                on_decode_error=record_decode_error,
+                dhash_threshold=args.dhash_threshold,
+            )
+        else:
+            groups = find_duplicate_photos(root, on_error=record_error)
     except (NotADirectoryError, OSError) as error:
         parser.error(str(error))
 
@@ -71,7 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Found {len(groups)} duplicate group(s):")
         for index, group in enumerate(groups, start=1):
             print(f"\nGroup {index}:")
-            for path in group:
+            paths = group["files"] if isinstance(group, dict) else group
+            for path in paths:
                 print(f"  {path.relative_to(root)}")
     else:
         print("No exact duplicate photos found.")

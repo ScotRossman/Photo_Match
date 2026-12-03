@@ -2,7 +2,7 @@
 
 Photo Match is a small, local command-line tool for finding exact duplicate
 photos. The first version identifies byte-for-byte copies using SHA-256; it
-does not modify or delete any files.
+does not modify or delete any files.  It is being written using spec driven development.  The spec.md file is the source of truth for the underlying application.  As new features are added, a file under the spec folder is created.
 
 For an explanation of how the application works, see the
 [Photo Match application guide](EDUCATION.md).
@@ -56,3 +56,6 @@ integration point for a future interface.
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+The tests include an integration scan of the real JPEG and HEIC files in
+`tests/testData`, in addition to focused tests using temporary sample files.

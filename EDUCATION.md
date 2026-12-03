@@ -115,8 +115,9 @@ From the project folder:
 python -m unittest discover -s tests -v
 ```
 
-The tests use temporary folders and sample bytes, so they do not need your
-personal photo collection.
+Most tests use temporary folders and sample bytes. An integration test also
+scans the real JPEG and HEIC files in `tests/testData` and checks that the
+known exact-copy pairs appear in the JSON report.
 
 ## Current limitations and learning opportunities
 
