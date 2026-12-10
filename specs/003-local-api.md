@@ -51,7 +51,21 @@ than implement a separate duplicate-detection algorithm.
 
 ## Proposed API Contract
 
-The following routes are a starting proposal, not yet a finalized interface:
+The following routes are a starting proposal, not yet a finalized interface.
+The initial API will use the unversioned `/api` route prefix. API versioning
+is not required for the initial release; introduce it later if compatibility
+needs make it necessary.
+
+### Selected transport and framework
+
+The local Python HTTP service will use FastAPI. The React UI will receive scan
+updates over Server-Sent Events (SSE) from
+`GET /api/scans/{scan_id}/events`. Each SSE message carries a JSON event with
+the `scan_id` and event type described below. Each scan runs in a background
+worker and publishes structured events to a per-job asynchronous queue. Events
+are buffered from job creation so the UI can subscribe after `POST /api/scans`
+returns without missing early updates. Event retention and replay after a
+reconnect remain to be decided.
 
 ### `GET /api/health`
 
@@ -100,7 +114,9 @@ the returned `path` as `root` in a subsequent `POST /api/scans` request.
 ### `POST /api/scans`
 
 Creates a scan job for the folder selected by the user. The request returns
-without waiting for the scan to finish.
+without waiting for file hashing or duplicate matching to finish. The API
+generates a unique `scan_id`, creates the job's event queue, starts a background
+worker, and immediately returns `202 Accepted`.
 
 Proposed request:
 
@@ -128,27 +144,118 @@ Proposed accepted response (`202 Accepted`):
 ### `GET /api/scans/{scan_id}/events`
 
 Subscribes the React UI to updates for a scan job. The subscription must
-provide job state changes, progress updates when available, non-fatal
-diagnostics, and the final result or failure. Updates must include the
-`scan_id` so clients can associate them with the correct job.
+provide the eligible-file total before matching begins, duplicate-group
+updates as groups are found, job state changes, non-fatal diagnostics, and the
+final result or failure. Updates must include the `scan_id` so clients can
+associate them with the correct job.
 
 The final successful update contains the result fields defined by `spec.md`:
 `root`, `method`, `duplicate_groups`, and any relevant diagnostics. Paths in
 `files` are relative to the resolved root, as in the existing JSON report.
-The exact event format and reconnection behavior are open decisions.
+The exact wire format and reconnection behavior are open decisions. Events
+must remain available long enough for the UI to subscribe after job creation
+without missing the initial count or any match updates.
+
+#### Required scan events
+
+Before hashing files or matching duplicates, the job enumerates supported
+image files under the selected root. The count includes eligible files that
+may later fail to read or decode.
+
+After enumeration, emit a `scan_started` event containing:
+
+```json
+{
+  "scan_id": "scan-identifier",
+  "type": "scan_started",
+  "files_to_scan": 1250,
+  "duplicate_groups_found": 0
+}
+```
+
+Each time a distinct duplicate group is identified, emit a
+`duplicate_group_found` event containing the updated total number of distinct
+duplicate groups and the group:
+
+```json
+{
+  "scan_id": "scan-identifier",
+  "type": "duplicate_group_found",
+  "duplicate_groups_found": 1,
+  "group": {
+    "files": [
+      "Family\\photo.jpg",
+      "Backup\\photo-copy.jpg"
+    ],
+    "match_type": "exact",
+    "distance": 0
+  }
+}
+```
+
+`duplicate_groups_found` counts groups, not matching pairs or files. Emit one
+`duplicate_group_found` event per distinct group, after its membership and
+match type are known. The count starts at zero and increases by one for each
+such event. If no groups are found, no `duplicate_group_found` event is sent.
+The completed result remains authoritative and must agree with the groups
+reported in these events.
+
+While files are being processed, the worker emits `scan_progress` events with
+the number of eligible files processed and the total from `scan_started`:
+
+```json
+{
+  "scan_id": "scan-identifier",
+  "type": "scan_progress",
+  "files_processed": 325,
+  "files_to_scan": 1250
+}
+```
+
+Non-fatal read errors and image-decode warnings are emitted as diagnostic
+events and do not stop the scan, consistent with `spec.md`.
+
+On successful completion, emit one terminal `complete` event containing
+`scan_id`, `type: "complete"`, `status: "completed"`, and the final result
+fields. On a fatal error, emit one terminal `failed` event with a safe,
+UI-displayable error. A terminal event is the last event for the job; the
+server then closes that SSE response.
+
+### `POST /api/scans/{scan_id}/cancel`
+
+Requests cancellation of a queued or running scan. The API sets a cancellation
+flag for the worker and returns without waiting for it to stop:
+
+```json
+{
+  "scan_id": "scan-identifier",
+  "status": "cancelling"
+}
+```
+
+The worker checks the flag while processing and stops cooperatively. A
+successful cancellation emits one terminal `cancelled` event containing
+`scan_id`, `type: "cancelled"`, and `status: "cancelled"`, then closes the
+event stream. Cancellation is a normal outcome, not a scan failure. The UI
+closes its `EventSource` after receiving any terminal event to prevent
+automatic reconnection. An unknown `scan_id` returns not found. A cancellation
+request for a terminal job does not change its result.
 
 ### `GET /api/scans/{scan_id}`
 
 Returns the current state of a scan job and, once complete, its final result.
 This supports the UI when it reconnects or needs to recover the current state
-after a subscription interruption.
+after a subscription interruption. Once enumeration is complete, the response
+also includes `files_to_scan` and `duplicate_groups_found`.
 
 Proposed job states:
 
 - `queued`: accepted but not yet started.
 - `running`: scanner is processing the selected folder.
+- `cancelling`: cancellation was requested and the worker is stopping.
 - `completed`: scan finished; result is available.
 - `failed`: scan could not complete because of a fatal error.
+- `cancelled`: scan stopped after a cancellation request.
 
 Non-fatal read errors and image decode warnings must follow `spec.md`; they
 must not turn an otherwise completed scan into a failed job.
@@ -162,6 +269,8 @@ must not turn an otherwise completed scan into a failed job.
 - File read and directory walk errors must follow `spec.md` and be represented
   in job updates and the final result in a form the UI can display.
 - Image decode warnings must remain non-fatal, consistent with `spec.md`.
+- Cancellation is cooperative and must not modify, move, rename, or delete
+  scanned files.
 - Unexpected server failures must not be returned as successful empty scan
   results.
 - Responses must not expose stack traces or unrelated local filesystem
@@ -169,17 +278,14 @@ must not turn an otherwise completed scan into a failed job.
 
 ## Open Decisions
 
-1. Should job updates use Server-Sent Events (recommended for this
-   one-directional stream) or another subscription transport?
-2. What progress fields can the scanner report, and at what granularity?
-3. How long should completed or failed job results remain available?
-4. How is the Python service started and stopped with the React application?
-5. Which HTTP framework and port-selection strategy should be used?
-6. What authentication or request validation is needed in addition to
+1. How long should completed or failed job results and events remain available?
+2. How is the Python service started and stopped with the React application?
+3. What port-selection strategy should be used?
+4. What authentication or request validation is needed in addition to
    loopback binding and origin restrictions?
-7. What is the exact schema for file-read errors, decode warnings, and partial
+5. What is the exact schema for file-read errors, decode warnings, and partial
    scan results?
-8. Should the API be versioned from its first release?
+6. What event replay behavior is required when the React UI reconnects?
 
 ## Acceptance Criteria
 
@@ -190,16 +296,33 @@ must not turn an otherwise completed scan into a failed job.
   reported as an API failure.
 - **API-AC-4:** A valid scan request creates a job and returns its identifier
   without waiting for the scan to finish.
-- **API-AC-5:** The React UI can subscribe to the job and receive progress,
-  diagnostics, and a terminal completed or failed update.
+- **API-AC-5:** Before matching begins, a `scan_started` event reports the
+  number of supported image files found under the selected root.
 - **API-AC-6:** A completed job exposes the resolved root, matching method,
   duplicate groups, and paths relative to the root.
-- **API-AC-7:** When perceptual matching is requested, results include the
+- **API-AC-7:** Each distinct duplicate group causes one
+  `duplicate_group_found` event containing the group and the updated
+  `duplicate_groups_found` count.
+- **API-AC-8:** The React UI can subscribe to job state changes, diagnostics,
+  match events, and a terminal completed or failed update over SSE without
+  missing events emitted after job creation.
+- **API-AC-9:** When perceptual matching is requested, results include the
   match type and distance defined by `spec.md`.
-- **API-AC-8:** Invalid roots and malformed requests are reported as errors,
+- **API-AC-10:** Invalid roots and malformed requests are reported as errors,
   not as empty successful results.
-- **API-AC-9:** Read and decode errors follow the handling rules in `spec.md`
+- **API-AC-11:** Read and decode errors follow the handling rules in `spec.md`
   and are returned in a UI-consumable form.
-- **API-AC-10:** The service listens only on loopback and does not permit
+- **API-AC-12:** The service listens only on loopback and does not permit
   wildcard cross-origin access.
-- **API-AC-11:** The API does not modify, move, rename, or delete any files.
+- **API-AC-13:** The API does not modify, move, rename, or delete any files.
+- **API-AC-14:** `POST /api/scans` creates a background job and returns its
+  `scan_id` with `202 Accepted` without waiting for scanning to finish.
+- **API-AC-15:** The job's queued events are delivered to a later SSE
+  subscription in order, including events emitted before the subscription.
+- **API-AC-16:** The worker emits structured progress events while processing
+  eligible files.
+- **API-AC-17:** A scan ends with exactly one terminal `complete`, `failed`,
+  or `cancelled` event, after which the SSE response closes.
+- **API-AC-18:** `POST /api/scans/{scan_id}/cancel` requests cooperative
+  cancellation; the UI closes its `EventSource` after receiving a terminal
+  event.
