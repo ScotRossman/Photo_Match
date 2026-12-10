@@ -63,9 +63,49 @@ updates over Server-Sent Events (SSE) from
 `GET /api/scans/{scan_id}/events`. Each SSE message carries a JSON event with
 the `scan_id` and event type described below. Each scan runs in a background
 worker and publishes structured events to a per-job asynchronous queue. Events
-are buffered from job creation so the UI can subscribe after `POST /api/scans`
-returns without missing early updates. Event retention and replay after a
-reconnect remain to be decided.
+are buffered while a scan is active so the UI can subscribe after
+`POST /api/scans` returns without missing early updates. Only the latest scan
+is retained in memory. Its event ring buffer is discarded at a terminal
+state, while its final snapshot remains available until a new scan starts or
+the service exits. Event replay after a reconnect remains to be decided.
+
+### Selected lifecycle and port behavior
+
+- In development, Vite proxies API requests to the Python service on a fixed
+  local development port. The Python service listens on loopback only.
+- In packaged/local use, the Python process binds to `127.0.0.1:0`, serves the
+  built React `dist/` files, and opens the UI at the assigned loopback URL.
+- On `SIGINT` or `SIGTERM`, the service sets a shared `threading.Event` to
+  request worker shutdown and joins scan workers for up to 3 seconds.
+
+### Selected authentication and path validation
+
+- At launch, the service mints one secret with
+  `secrets.token_urlsafe(32)`. The trusted UI exchanges it once for an
+  `HttpOnly`, `SameSite=Strict`, `Path=/api` session cookie so the browser's
+  native `EventSource` can authenticate the SSE request.
+- Authenticated API operations, including scan event streams, require the
+  session cookie. State-changing `POST` requests also require an
+  `X-App-Intent` header with a route-specific value (for example, `scan`).
+- Browser-origin access is limited to the trusted UI origin; wildcard CORS is
+  prohibited.
+- The service canonicalizes `root` before validation, rejects paths containing
+  NUL bytes, and does not follow symlinks in API scans. Symlinked roots,
+  directories, and file entries are not scanned.
+
+### `POST /api/auth/session`
+
+Exchanges the per-launch secret for the session cookie. The secret is accepted
+only once. The trusted UI sends it in the request body:
+
+```json
+{
+  "secret": "per-launch-secret"
+}
+```
+
+On success the service sets the session cookie and does not return the secret.
+This bootstrap route uses `X-App-Intent: session`.
 
 ### `GET /api/health`
 
@@ -131,6 +171,9 @@ Proposed request:
 - `distance` is optional. If omitted, perform exact SHA-256 matching only. If
   provided, perform exact matching followed by dHash matching using that
   nonnegative threshold.
+- Only one scan may be queued, running, or cancelling at a time. While one is
+  active, a new scan request is rejected with `409 Conflict`. Once the current
+  scan is terminal, a new scan may start and replaces the retained snapshot.
 
 Proposed accepted response (`202 Accepted`):
 
@@ -152,9 +195,10 @@ associate them with the correct job.
 The final successful update contains the result fields defined by `spec.md`:
 `root`, `method`, `duplicate_groups`, and any relevant diagnostics. Paths in
 `files` are relative to the resolved root, as in the existing JSON report.
-The exact wire format and reconnection behavior are open decisions. Events
-must remain available long enough for the UI to subscribe after job creation
-without missing the initial count or any match updates.
+The exact wire format and reconnection behavior are open decisions. While the
+job is active, buffered events must remain available for a later subscription.
+After termination the event ring buffer is discarded; `GET /api/scans/{scan_id}`
+remains the source for the retained final snapshot.
 
 #### Required scan events
 
@@ -278,14 +322,12 @@ must not turn an otherwise completed scan into a failed job.
 
 ## Open Decisions
 
-1. How long should completed or failed job results and events remain available?
-2. How is the Python service started and stopped with the React application?
-3. What port-selection strategy should be used?
-4. What authentication or request validation is needed in addition to
-   loopback binding and origin restrictions?
-5. What is the exact schema for file-read errors, decode warnings, and partial
+1. How is the per-launch secret delivered to the trusted UI?
+2. What is the exact schema for file-read errors, decode warnings, and partial
    scan results?
-6. What event replay behavior is required when the React UI reconnects?
+3. What event replay behavior is required when the React UI reconnects?
+4. What exact fixed port should the Python service use in development?
+5. Should `/api/health` require the session cookie?
 
 ## Acceptance Criteria
 
@@ -304,8 +346,9 @@ must not turn an otherwise completed scan into a failed job.
   `duplicate_group_found` event containing the group and the updated
   `duplicate_groups_found` count.
 - **API-AC-8:** The React UI can subscribe to job state changes, diagnostics,
-  match events, and a terminal completed or failed update over SSE without
-  missing events emitted after job creation.
+  match events, and a terminal completed, failed, or cancelled update over
+  SSE while the scan is active; after termination, the final snapshot is
+  recoverable from `GET /api/scans/{scan_id}`.
 - **API-AC-9:** When perceptual matching is requested, results include the
   match type and distance defined by `spec.md`.
 - **API-AC-10:** Invalid roots and malformed requests are reported as errors,
@@ -317,8 +360,9 @@ must not turn an otherwise completed scan into a failed job.
 - **API-AC-13:** The API does not modify, move, rename, or delete any files.
 - **API-AC-14:** `POST /api/scans` creates a background job and returns its
   `scan_id` with `202 Accepted` without waiting for scanning to finish.
-- **API-AC-15:** The job's queued events are delivered to a later SSE
-  subscription in order, including events emitted before the subscription.
+- **API-AC-15:** While a scan is active, events emitted before an SSE
+  subscription are delivered in order; after termination, the final snapshot
+  remains available through `GET /api/scans/{scan_id}`.
 - **API-AC-16:** The worker emits structured progress events while processing
   eligible files.
 - **API-AC-17:** A scan ends with exactly one terminal `complete`, `failed`,
@@ -326,3 +370,20 @@ must not turn an otherwise completed scan into a failed job.
 - **API-AC-18:** `POST /api/scans/{scan_id}/cancel` requests cooperative
   cancellation; the UI closes its `EventSource` after receiving a terminal
   event.
+- **API-AC-19:** The service retains only the latest scan snapshot, discards
+  its event ring buffer on a terminal state, and retains the snapshot until a
+  new scan starts or the process exits.
+- **API-AC-20:** Development uses a fixed loopback service port behind the
+  Vite proxy; packaged/local use binds to `127.0.0.1:0`, serves `dist/`, and
+  opens the assigned loopback URL.
+- **API-AC-21:** On `SIGINT` or `SIGTERM`, the service signals worker shutdown
+  with a `threading.Event` and joins workers for at most 3 seconds.
+- **API-AC-22:** The one-time launch secret is exchanged for an
+  `HttpOnly`, `SameSite=Strict`, `Path=/api` cookie; authenticated operations
+  require that cookie and state-changing `POST`s require `X-App-Intent`.
+- **API-AC-23:** API scan roots are canonicalized, NUL-containing paths are
+  rejected, and symlinked roots, directories, and file entries are not
+  followed.
+- **API-AC-24:** A scan request received while another scan is queued,
+  running, or cancelling is rejected with `409 Conflict`; a later accepted
+  scan replaces the previous terminal snapshot.
